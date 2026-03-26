@@ -1,0 +1,550 @@
+---
+title: "EMG Classification of Myositis vs. Mimics"
+subtitle: ""
+author: ""
+date: ""
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    fig_caption: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  fig.retina = 2,
+  dpi = 150
+)
+
+library(haven)
+library(tidyr)
+library(dplyr)
+library(ggplot2)
+library(lme4)
+library(tidymodels)
+library(probably)
+library(desirability2)
+
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      plot.subtitle = element_text(color = "grey40"),
+      strip.text = element_text(face = "bold"),
+      legend.position = "bottom"
+    )
+)
+
+palette_main <- c("#2C7BB6", "#D7191C")
+```
+
+# Data Loading & Preparation
+
+```{r data-loading}
+df <- read_spss("data/raw/IIM EMG edit3_new.sav")
+
+general_cols <- c("Participant_Id", "Subtype_Myositis_Mimics", "Sex", "Age")
+
+pred_cols <- c(
+  "Fib_PSW",
+  "spont_fasc",
+  "contr_dur",
+  "contr_poly",
+  "onder1mv",
+  "maxcontr_comm",
+  "maxcontr_crd"
+)
+
+df_prep_wide <- df |>
+  select(contains(c(general_cols, pred_cols)) & !contains("overall")) |>
+  mutate(across(contains(pred_cols), function(x) as.numeric(ifelse(as.numeric(x) > 1, 1, x)))) |>
+  rename_with(tolower, everything()) |>
+  rename_with(
+    .fn = function(.x) sub("^ampl_([A-Za-z0-9]+)_dich_(.+)$", "ampl_\\2_\\1", .x),
+    .cols = contains("dich_onder1mv")
+  ) |>
+  rename(mimics_myositis = subtype_myositis_mimics) |>
+  arrange(participant_id) |>
+  mutate(across(all_of(c("participant_id", "mimics_myositis", "sex")), haven::as_factor))
+
+df_fit <- df_prep_wide |>
+  select(-participant_id)
+```
+
+# Train/Test Split
+
+We split the data 75/25 using stratified sampling on the outcome variable to preserve class balance in both sets. We look at the outcome distribution across training and test splits for each sex.
+
+```{r split}
+set.seed(123)
+
+data_split <- initial_split(
+  df_fit,
+  prop = 0.6,
+  strata = mimics_myositis
+)
+
+df_train <- training(data_split)
+df_test <- testing(data_split)
+```
+
+```{r split-summary}
+df_train |>
+  count(mimics_myositis) |>
+  knitr::kable(caption = "Training set: outcome distribution")
+
+df_train |>
+  group_by(sex) |>
+  count(mimics_myositis) |>
+  knitr::kable(caption = "Training set: outcome by sex")
+
+df_test |>
+  count(mimics_myositis) |>
+  knitr::kable(caption = "Test set: outcome distribution")
+
+df_test |>
+  group_by(sex) |>
+  count(mimics_myositis) |>
+  knitr::kable(caption = "Test set: outcome by sex")
+```
+
+We also compute descriptive statistics for train and test data.
+
+```{r split-descriptives}
+
+df_train |>
+  mutate(across(where(is.factor), function(x) as.numeric(x) - 1)) |>
+  pivot_longer(cols = everything()) |>
+  mutate(split = "train") |>
+  rbind.data.frame(df_test |>
+    mutate(across(where(is.factor), function(x) as.numeric(x) - 1)) |>
+    pivot_longer(cols = everything()) |>
+    mutate(split = "test")
+  )  |>
+  group_by(name, split) |>
+  summarise(mean = mean(value, na.rm = TRUE), sd = sd(value, na.rm = TRUE), n_missing = sum(is.na(value))) |>
+  pivot_wider(id_cols = "name", names_from = "split", values_from = c("mean", "sd", "n_missing")) |>
+  select(c(name, mean_train, sd_train, n_missing_train, mean_test, sd_test, n_missing_test)) |>
+  knitr::kable(caption = "Descriptive statistics for train and test set", digits = 2)
+
+```
+
+
+# Cross-Validation Setup
+
+We use 5-fold cross-validation stratified on the outcome for model tuning and evaluation.
+
+```{r cv}
+set.seed(123)
+
+cv_val <- vfold_cv(df_train, v = 5, strata = mimics_myositis)
+```
+
+# Preprocessing Recipes
+
+Three imputation strategies are compared, each sharing common preprocessing steps:
+
+1. **Median imputation** --- replaces missing numeric values with column medians.
+2. **KNN imputation** --- uses nearest neighbours to impute missing values.
+3. **Bagged tree imputation** --- fits bagged decision trees to predict missing values.
+
+All recipes also remove near-zero variance predictors, filter columns with excessive missingness, normalize numeric predictors, and create dummy variables for nominal predictors.
+
+```{r recipes}
+recipe_median_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
+  step_nzv(all_predictors()) |>
+  step_filter_missing(all_predictors()) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_corr()
+
+recipe_knn_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
+  step_nzv(all_predictors()) |>
+  step_filter_missing(all_predictors()) |>
+  step_impute_knn(all_predictors()) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_corr()
+
+recipe_bag_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
+  step_nzv(all_predictors()) |>
+  step_filter_missing(all_predictors()) |>
+  step_impute_bag(all_predictors()) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_corr()
+```
+
+# Model Specifications
+
+We compare two model types:
+
+- **Lasso logistic regression** (`glmnet`): L1-regularised logistic regression with the penalty parameter tuned. Produces sparse models with built-in feature selection.
+- **XGBoost** (`xgboost`): Gradient boosted trees with 500 rounds, tree depth of 6, and tuned learning rate and `mtry`.
+
+```{r models}
+spec_lr <- logistic_reg(
+  penalty = tune(),
+  mixture = 1
+) |>
+  set_engine("glmnet")
+
+spec_bt <- boost_tree(
+  mode = "classification",
+  trees = 500L,
+  tree_depth = tune(),
+  mtry = tune(),
+  learn_rate = tune(),
+  min_n = tune()
+) |>
+  set_engine("xgboost")
+
+penalty_grid <- tibble(penalty = 10^seq(-4, 0, length.out = 50))
+
+bt_grid <- expand.grid(
+  mtry = seq(2, 20, length.out = 5),
+  learn_rate = 10^seq(-4, 0, length.out = 10),
+  tree_depth = seq(2, 10, length.out = 3),
+  min_n = seq(2, 10, length.out = 3)
+)
+```
+
+# Workflow Set & Tuning
+
+We cross the 3 imputation recipes with the 2 model types, creating 6 workflows. The lasso workflows use a custom penalty grid; all workflows save predictions for later analysis.
+
+Demographic parity (i.e., how much predicted probabilities differ between male and female patients) are evaluated alongside accuracy, ROC AUC, and Brier score, stratified by sex.
+
+```{r workflow-set}
+wflow_set <- workflow_set(
+    preproc = list(median = recipe_median_impute, knn = recipe_knn_impute, bag = recipe_bag_impute),
+    models = list(lr = spec_lr, bt = spec_bt)
+  ) |>
+  option_add(
+    grid = penalty_grid,
+    id = "median_lr"
+  ) |>
+  option_add(
+    grid = penalty_grid,
+    id = "knn_lr"
+  ) |>
+  option_add(
+    grid = penalty_grid,
+    id = "bag_lr"
+  ) |>
+  option_add(
+    grid = bt_grid,
+    id = "median_bt"
+  ) |>
+  option_add(
+    grid = bt_grid,
+    id = "knn_bt"
+  ) |>
+  option_add(
+    grid = bt_grid,
+    id = "bag_bt"
+  ) |>
+  option_add(control = control_grid(save_pred = TRUE))
+
+m_set <- metric_set(
+  accuracy,
+  roc_auc,
+  brier_class,
+  demographic_parity(sex),
+  specificity,
+  sensitivity
+)
+```
+
+```{r tuning, cache=TRUE}
+set.seed(123)
+
+wflow_set_fit <- workflow_map(
+  wflow_set,
+  verbose = TRUE,
+  seed = 123,
+  metrics = m_set,
+  resamples = cv_val,
+)
+```
+
+# Model Comparison
+
+## Metric Overview
+
+```{r metric-comparison, fig.width=10, fig.height=8}
+wflow_set_fit |>
+  collect_metrics() |>
+  ggplot(aes(x = model, y = mean, color = preproc)) +
+  facet_wrap(~ .metric, scales = "free_y") +
+  geom_violin(color = "black") +
+  geom_point(size = 2.5, position = position_jitter(0.1)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  scale_color_brewer(palette = "Set2", name = "Imputation") +
+  labs(
+    title = "Cross-Validated Performance Across Workflows",
+    subtitle = "Comparing imputation strategies and model types",
+    x = "Model Type",
+    y = "Mean Score"
+  )
+```
+
+## Workflow Ranking
+
+Workflows ranked by ROC AUC:
+
+```{r ranking}
+rank_results(wflow_set_fit, rank_metric = "roc_auc") |>
+  filter(.metric == "roc_auc") |>
+  top_n(10, wt = mean) |>
+  knitr::kable(digits = 3, caption = "Workflow ranking by ROC AUC")
+```
+
+## Tuning Curves
+
+```{r tuning-lr, fig.height=8}
+autoplot(wflow_set_fit, id = "median_lr") +
+  scale_color_brewer(palette = "Set2") +
+  labs(title = "Lasso Logistic Regression: Tuning Results (Median Imputation)")
+```
+
+```{r tuning-bt, fig.height=8}
+autoplot(wflow_set_fit, id = "median_bt") +
+  geom_line() +
+  scale_color_brewer(palette = "Set2") +
+  labs(title = "XGBoost: Tuning Results (Median Imputation)")
+```
+
+# Best Model Selection
+
+We select the best lasso logistic regression model (median imputation) using the "percent loss" method: among models within 10% of the best ROC AUC, we prefer the highest penalty (most regularization) for a more parsimonious model.
+
+```{r best-params}
+best_workflow <- wflow_set_fit |>
+  extract_workflow_set_result("median_bt")
+
+best_params <- best_workflow |>
+  # select_by_pct_loss(metric = "roc_auc", limit = 10, desc(penalty))
+  select_best(metric = "roc_auc")
+
+best_params |>
+  knitr::kable(digits = 4, caption = "Selected hyperparameters")
+```
+
+## ROC Curve
+
+```{r roc-curve, fig.height=5}
+lr_auc <- best_workflow |>
+  collect_predictions(parameters = best_params) |>
+  roc_curve(mimics_myositis, .pred_Mimics) |>
+  mutate(model = "Logistic Regression")
+
+autoplot(lr_auc) +
+  labs(
+    title = "ROC Curve: Lasso Logistic Regression",
+    subtitle = "Cross-validated predictions"
+  )
+```
+
+## Cross-Validated Metrics
+
+```{r best-metrics}
+best_workflow |>
+  collect_metrics() |>
+  filter(.config == best_params$.config) |>
+  knitr::kable(digits = 3, caption = "Metrics for selected model configuration")
+```
+
+# Model Coefficients
+
+```{r coefficients}
+final_model_config <-
+  extract_workflow(wflow_set_fit, "median_bt") |>
+  finalize_workflow(best_params)
+
+final_model_fit_train <- final_model_config |>
+  fit(df_train)
+
+final_model_coefs <- final_model_fit_train |>
+  tidy()
+
+final_model_coefs_filtered <- final_model_coefs |>
+  filter(estimate != 0) |>
+  separate("term", into = c("pred", "muscle"), sep = "_(?=[^_]*$)")
+```
+
+```{r coef-table}
+final_model_coefs_filtered |>
+  arrange(desc(abs(estimate))) |>
+  knitr::kable(digits = 3, caption = "Non-zero lasso coefficients (sorted by magnitude)")
+```
+
+```{r coef-plot, fig.height=6}
+final_model_coefs_filtered |>
+  ggplot(aes(x = estimate, y = reorder(paste(pred, muscle, sep = " - "), abs(estimate)), fill = estimate > 0)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_manual(values = palette_main) +
+  labs(
+    title = "Non-Zero Lasso Coefficients",
+    subtitle = "Features retained after L1 regularisation",
+    x = "Coefficient Estimate",
+    y = NULL
+  )
+```
+
+```{r coef-by-muscle}
+final_model_coefs_filtered |>
+  group_by(muscle) |>
+  count() |>
+  arrange(desc(n)) |>
+  knitr::kable(caption = "Number of retained features per muscle")
+```
+
+# Calibration Analysis
+
+We want to evaluate how well predicted class probabilities match observed class labels. A good calibration means that predicated class probabilities are interpretable (i.e., a predicted probability of 0.2 would indicate that there is a 20% chance that a patient has myositis).
+
+## Pre-Calibration
+
+```{r cal-pre-windowed, fig.height=5}
+best_workflow_predictions <- best_workflow |>
+  collect_predictions(parameters = best_params)
+
+best_workflow_predictions |>
+  cal_plot_windowed(
+    truth = mimics_myositis,
+    estimate = .pred_Myositis,
+    event_level = "second",
+    step_size = 0.025
+  ) +
+  labs(title = "Calibration Plot (Pre-Calibration)")
+```
+
+```{r cal-pre-hist, fig.height=4}
+best_workflow_predictions |>
+  ggplot(aes(.pred_Myositis, fill = mimics_myositis)) +
+  geom_histogram(col = "white", bins = 40, alpha = 0.8) +
+  facet_wrap(~ mimics_myositis, ncol = 1) +
+  geom_rug(aes(color = mimics_myositis), alpha = 0.5) +
+  scale_fill_manual(values = palette_main, guide = "none") +
+  scale_color_manual(values = palette_main, guide = "none") +
+  labs(
+    title = "Prediction Distribution (Pre-Calibration)",
+    x = "Predicted Probability of Myositis",
+    y = "Count"
+  )
+```
+
+The calibration plot shows that the model is mis-calibrated for lower predicted probabilities. While the predicted class probabilities for myositis are all high, the probabilities for mimics are more uniformly distributed across lower and middle values.
+
+## Logistic Calibration
+
+We apply logistic calibration (Platt scaling) and re-evaluate using cross-validation.
+
+```{r calibration, cache=TRUE}
+best_workflow_resamples <- final_model_config |>
+  fit_resamples(cv_val, control = control_resamples(save_pred = TRUE))
+
+logit_val_best <- cal_validate_logistic(
+  best_workflow_resamples,
+  metrics = metric_set(roc_auc, brier_class),
+  save_pred = TRUE,
+  smooth = FALSE
+)
+
+logit_val_best |>
+  collect_metrics() |>
+  knitr::kable(digits = 3, caption = "Metrics after logistic calibration")
+```
+
+```{r cal-post-windowed, fig.height=5}
+collect_predictions(logit_val_best) |>
+  filter(.type == "calibrated") |>
+  cal_plot_windowed(
+    truth = mimics_myositis,
+    estimate = .pred_Myositis,
+    event_level = "second",
+    step_size = 0.05
+  ) +
+  labs(title = "Calibration Plot (Post Logistic Calibration)")
+```
+
+```{r cal-post-hist, fig.height=4}
+collect_predictions(logit_val_best) |>
+  ggplot(aes(.pred_Myositis, fill = mimics_myositis)) +
+  geom_histogram(col = "white", bins = 40, alpha = 0.8) +
+  facet_wrap(~ mimics_myositis, ncol = 1) +
+  geom_rug(aes(color = mimics_myositis), alpha = 0.5) +
+  scale_fill_manual(values = palette_main, guide = "none") +
+  scale_color_manual(values = palette_main, guide = "none") +
+  labs(
+    title = "Prediction Distribution (Post Logistic Calibration)",
+    x = "Predicted Probability of Myositis",
+    y = "Count"
+  )
+```
+
+Logistic calibration has not improved the model calibration. We continue with the uncalibrated model.
+
+# Threshold Tuning
+
+The default classification threshold of 0.5 may not be optimal. We evaluate sensitivity, specificity, and Youden's J index across a range of thresholds to find a cut-point that best balances the two.
+
+```{r threshold-perf}
+best_workflow_thresholds <- best_workflow_predictions |>
+  threshold_perf(
+    truth = mimics_myositis,
+    estimate = .pred_Myositis,
+    event_level = "second",
+    thresholds = seq(0.5, 1.0, 0.025)
+  )
+```
+
+```{r threshold-plot, fig.height=5}
+optimal_threshold <- best_workflow_thresholds |>
+  filter(.metric == "j_index") |>
+  arrange(desc(.estimate)) |>
+  slice(1) |>
+  pull(.threshold)
+
+best_workflow_thresholds |>
+  filter(.metric != "distance") |>
+  ggplot(aes(x = .threshold, y = .estimate, color = .metric)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.5) +
+  geom_vline(xintercept = optimal_threshold, linetype = "dashed", color = "grey40") +
+  annotate("text", x = optimal_threshold + 0.01, y = 0.1,
+           label = paste("Optimal:", optimal_threshold), hjust = 0, color = "grey40") +
+  scale_color_brewer(palette = "Set2", name = "Metric") +
+  labs(
+    title = "Threshold Performance",
+    subtitle = "Sensitivity, specificity, and J index across classification thresholds",
+    x = "Threshold",
+    y = "Estimate"
+  )
+```
+
+# Final Evaluation on Test Set
+
+We fit the final model on the full training set and evaluate on the held-out test set.
+
+```{r final-fit, cache=TRUE}
+final_model_fit <- final_model_config  |>
+  last_fit(data_split, metrics = m_set)
+```
+
+```{r final-metrics}
+final_model_fit |>
+  collect_metrics() |>
+  knitr::kable(digits = 3, caption = "Final model performance on test set")
+```
+
+We see that the ROC AUC and Brier score are a bit lower than in our training set.
