@@ -31,9 +31,11 @@ library(lme4)
 library(tidymodels)
 library(probably)
 library(desirability2)
+library(important)
+library(vip)
 
 theme_set(
-  theme_minimal(base_size = 13) +
+  theme_classic(base_size = 13) +
     theme(
       plot.title = element_text(face = "bold"),
       plot.subtitle = element_text(color = "grey40"),
@@ -47,12 +49,14 @@ palette_main <- c("#2C7BB6", "#D7191C")
 
 # Data Loading & Preparation
 
+We predict the binary outcome Myositis vs. Mimics using sex (binary), age (continuous), and seven EMG features each measured at 10 different muscles.
+
 ```{r data-loading}
-df <- read_spss("data/raw/IIM EMG edit3_new.sav")
+df_raw <- read_spss("data/raw/IIM EMG edit3_new.sav")
 
 general_cols <- c("Participant_Id", "Subtype_Myositis_Mimics", "Sex", "Age")
 
-pred_cols <- c(
+emg_cols <- c(
   "Fib_PSW",
   "spont_fasc",
   "contr_dur",
@@ -62,16 +66,24 @@ pred_cols <- c(
   "maxcontr_crd"
 )
 
-df_prep_wide <- df |>
-  select(contains(c(general_cols, pred_cols)) & !contains("overall")) |>
-  mutate(across(contains(pred_cols), function(x) as.numeric(ifelse(as.numeric(x) > 1, 1, x)))) |>
+set.seed(123145)
+
+df_prep_wide <- df_raw |>
+  # Select all general and EMG columns but not those who contain the string 'overall'
+  select(contains(c(general_cols, emg_cols)) & !contains("overall")) |>
+  # Make sure that all EMG columns are binary
+  mutate(across(contains(emg_cols), function(x) as.numeric(ifelse(as.numeric(x) > 1, 1, x)))) |>
+  # Make sure all variables are lower case
   rename_with(tolower, everything()) |>
+  # Rename EMG variables to standardize name patterns
   rename_with(
     .fn = function(.x) sub("^ampl_([A-Za-z0-9]+)_dich_(.+)$", "ampl_\\2_\\1", .x),
     .cols = contains("dich_onder1mv")
   ) |>
   rename(mimics_myositis = subtype_myositis_mimics) |>
+  # Make sure that data is always in the same order for reproducibility
   arrange(participant_id) |>
+  # Transform categorical variables to factor
   mutate(across(all_of(c("participant_id", "mimics_myositis", "sex")), haven::as_factor))
 
 df_fit <- df_prep_wide |>
@@ -80,7 +92,7 @@ df_fit <- df_prep_wide |>
 
 # Train/Test Split
 
-We split the data 75/25 using stratified sampling on the outcome variable to preserve class balance in both sets. We look at the outcome distribution across training and test splits for each sex.
+We split the data 60/40 using stratified sampling on the outcome variable to preserve class balance in both sets. We look at the outcome distribution across training and test splits for each sex.
 
 ```{r split}
 set.seed(123)
@@ -155,7 +167,10 @@ Three imputation strategies are compared, each sharing common preprocessing step
 2. **KNN imputation** --- uses nearest neighbours to impute missing values.
 3. **Bagged tree imputation** --- fits bagged decision trees to predict missing values.
 
-All recipes also remove near-zero variance predictors, filter columns with excessive missingness, normalize numeric predictors, and create dummy variables for nominal predictors.
+All recipes also remove near-zero variance predictors, filter columns with excessive missingness, normalize numeric predictors, create dummy variables for nominal predictors, and remove variables with high intercorrelations ($> 0.9$).
+
+XGBoost models have an additional step that selects the best `prop_term` features based on the
+ROC AUC score with the outcome variable.
 
 ```{r recipes}
 recipe_median_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
@@ -181,6 +196,17 @@ recipe_bag_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_normalize(all_numeric_predictors()) |>
   step_dummy(all_nominal_predictors()) |>
   step_corr()
+
+score_name = "roc_auc"
+
+recipe_median_impute_bt <- recipe_median_impute |>
+  step_predictor_best(all_predictors(), score = score_name, prop_terms = tune())
+
+recipe_knn_impute_bt <- recipe_knn_impute |>
+  step_predictor_best(all_predictors(), score = score_name, prop_terms = tune())
+
+recipe_bag_impute_bt <- recipe_bag_impute |>
+  step_predictor_best(all_predictors(), score = score_name, prop_terms = tune())
 ```
 
 # Model Specifications
@@ -188,7 +214,7 @@ recipe_bag_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
 We compare two model types:
 
 - **Lasso logistic regression** (`glmnet`): L1-regularised logistic regression with the penalty parameter tuned. Produces sparse models with built-in feature selection.
-- **XGBoost** (`xgboost`): Gradient boosted trees with 500 rounds, tree depth of 6, and tuned learning rate and `mtry`.
+- **XGBoost** (`xgboost`): Gradient boosted decision tree with 500 trees, tree depth of 6, minimum number of leave nodes 2, and tuned learning rate and `mtry`.
 
 ```{r models}
 spec_lr <- logistic_reg(
@@ -200,33 +226,46 @@ spec_lr <- logistic_reg(
 spec_bt <- boost_tree(
   mode = "classification",
   trees = 500L,
-  tree_depth = tune(),
+  tree_depth = 6,
   mtry = tune(),
   learn_rate = tune(),
-  min_n = tune()
+  min_n = 2
 ) |>
   set_engine("xgboost")
 
-penalty_grid <- tibble(penalty = 10^seq(-4, 0, length.out = 50))
+penalty_grid <- tibble(penalty = 10^seq(-3, 0, length.out = 50))
 
 bt_grid <- expand.grid(
   mtry = seq(2, 20, length.out = 5),
   learn_rate = 10^seq(-4, 0, length.out = 10),
-  tree_depth = seq(2, 10, length.out = 3),
-  min_n = seq(2, 10, length.out = 3)
+  prop_terms = c(0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1.0)
 )
 ```
 
 # Workflow Set & Tuning
 
-We cross the 3 imputation recipes with the 2 model types, creating 6 workflows. The lasso workflows use a custom penalty grid; all workflows save predictions for later analysis.
+We cross the 3 imputation recipes with the 2 model types, creating 6 workflows. Both models use custom hyperparameter grids; all workflows save predictions for later analysis.
 
-Demographic parity (i.e., how much predicted probabilities differ between male and female patients) are evaluated alongside accuracy, ROC AUC, and Brier score, stratified by sex.
+Demographic parity (i.e., how much predicted probabilities differ between male and female patients) are evaluated alongside accuracy, ROC AUC, Brier score, sensitivity, and specificity.
 
 ```{r workflow-set}
-wflow_set <- workflow_set(
-    preproc = list(median = recipe_median_impute, knn = recipe_knn_impute, bag = recipe_bag_impute),
-    models = list(lr = spec_lr, bt = spec_bt)
+wflow_set <- bind_rows(
+    workflow_set(
+      preproc = list(
+        median = recipe_median_impute,
+        knn = recipe_knn_impute,
+        bag = recipe_bag_impute
+      ),
+      models = list(lr = spec_lr)
+    ),
+    workflow_set(
+      preproc = list(
+        median = recipe_median_impute_bt,
+        knn = recipe_knn_impute_bt,
+        bag = recipe_bag_impute_bt
+      ),
+      models = list(bt = spec_bt)
+    )
   ) |>
   option_add(
     grid = penalty_grid,
@@ -254,14 +293,20 @@ wflow_set <- workflow_set(
   ) |>
   option_add(control = control_grid(save_pred = TRUE))
 
-m_set <- metric_set(
-  accuracy,
+# Probability-based metrics
+m_set_prob <- metric_set(
   roc_auc,
-  brier_class,
-  demographic_parity(sex),
-  specificity,
-  sensitivity
+  brier_class
 )
+
+# Class-label-based metrics (event_level = "second" → Myositis as positive)
+m_set_class <- metric_set(
+  accuracy,
+  specificity,
+  sensitivity,
+  demographic_parity(sex)
+)
+
 ```
 
 ```{r tuning, cache=TRUE}
@@ -271,9 +316,13 @@ wflow_set_fit <- workflow_map(
   wflow_set,
   verbose = TRUE,
   seed = 123,
-  metrics = m_set,
-  resamples = cv_val,
+  metrics = m_set_prob,
+  resamples = cv_val
 )
+
+save(wflow_set_fit, file = "cv_fit.RData")
+# load("cv_fit.RData")
+
 ```
 
 # Model Comparison
@@ -304,52 +353,60 @@ Workflows ranked by ROC AUC:
 ```{r ranking}
 rank_results(wflow_set_fit, rank_metric = "roc_auc") |>
   filter(.metric == "roc_auc") |>
-  top_n(10, wt = mean) |>
+  slice_max(n = 10, order_by = mean) |>
   knitr::kable(digits = 3, caption = "Workflow ranking by ROC AUC")
 ```
 
 ## Tuning Curves
 
-```{r tuning-lr, fig.height=8}
-autoplot(wflow_set_fit, id = "median_lr") +
-  scale_color_brewer(palette = "Set2") +
-  labs(title = "Lasso Logistic Regression: Tuning Results (Median Imputation)")
-```
+We can plot the influence of hyperparameters on the best workflow.
 
 ```{r tuning-bt, fig.height=8}
-autoplot(wflow_set_fit, id = "median_bt") +
+best_workflow_name <- "bag_bt"
+
+autoplot(wflow_set_fit, id = best_workflow_name) +
   geom_line() +
   scale_color_brewer(palette = "Set2") +
-  labs(title = "XGBoost: Tuning Results (Median Imputation)")
+  labs(title = "XGBoost: Tuning Results (Bagged Tree Imputation)") +
+  theme(text = element_text(size=6))
 ```
 
 # Best Model Selection
 
-We select the best lasso logistic regression model (median imputation) using the "percent loss" method: among models within 10% of the best ROC AUC, we prefer the highest penalty (most regularization) for a more parsimonious model.
+We select the best XGBoost model (BAG imputation) using the "percent loss" method: among models within 5% of the best ROC AUC, we prefer the the one with the fewest number of predictors `prop_terms` for a more parsimonious model.
 
 ```{r best-params}
 best_workflow <- wflow_set_fit |>
-  extract_workflow_set_result("median_bt")
+  extract_workflow_set_result(best_workflow_name)
 
 best_params <- best_workflow |>
-  # select_by_pct_loss(metric = "roc_auc", limit = 10, desc(penalty))
-  select_best(metric = "roc_auc")
+  select_by_pct_loss(metric = "roc_auc", prop_terms, limit = 5)
 
 best_params |>
   knitr::kable(digits = 4, caption = "Selected hyperparameters")
 ```
 
+The selected model has 5% of the original number of features, a low learning rate, and a low number of features randomly selected at each tree split.
+
+```{r final-model-config}
+final_model_config <- wflow_set_fit |>
+  extract_workflow(best_workflow_name) |>
+  finalize_workflow(best_params)
+```
+
 ## ROC Curve
+
+We can plot the ROC curve of the selected model.
 
 ```{r roc-curve, fig.height=5}
 lr_auc <- best_workflow |>
   collect_predictions(parameters = best_params) |>
   roc_curve(mimics_myositis, .pred_Mimics) |>
-  mutate(model = "Logistic Regression")
+  mutate(model = "XGBoost")
 
 autoplot(lr_auc) +
   labs(
-    title = "ROC Curve: Lasso Logistic Regression",
+    title = "ROC Curve: XGBoost",
     subtitle = "Cross-validated predictions"
   )
 ```
@@ -361,51 +418,72 @@ best_workflow |>
   collect_metrics() |>
   filter(.config == best_params$.config) |>
   knitr::kable(digits = 3, caption = "Metrics for selected model configuration")
+
 ```
 
 # Model Coefficients
 
-```{r coefficients}
-final_model_config <-
-  extract_workflow(wflow_set_fit, "median_bt") |>
-  finalize_workflow(best_params)
+## Cross-Validated Variable Importance
 
-final_model_fit_train <- final_model_config |>
-  fit(df_train)
+We can compute the variable importance of selected predictors in each CV fold.
 
-final_model_coefs <- final_model_fit_train |>
-  tidy()
+```{r vip-cv, cache=TRUE, dependson="tuning"}
+vip_extract_fn <- function(x) {
+  x |>
+    extract_fit_parsnip() |>
+    vip::vi(method = "model")
+}
 
-final_model_coefs_filtered <- final_model_coefs |>
-  filter(estimate != 0) |>
-  separate("term", into = c("pred", "muscle"), sep = "_(?=[^_]*$)")
+cv_fits_for_vip <- final_model_config |>
+  fit_resamples(
+    resamples = cv_val,
+    control = control_resamples(save_pred = FALSE, extract = vip_extract_fn)
+  )
+
+vip_cv_long <- cv_fits_for_vip |>
+  select(id, .extracts) |>
+  tidyr::unnest(.extracts) |>
+  tidyr::unnest(.extracts) |>
+  rename(fold = id)
+
+vip_cv_summary <- vip_cv_long |>
+  group_by(Variable) |>
+  summarise(
+    mean_importance = mean(Importance, na.rm = TRUE),
+    sd_importance   = sd(Importance, na.rm = TRUE),
+    n_folds_nonzero = sum(Importance > 0),
+    .groups = "drop"
+  ) |>
+  arrange(desc(mean_importance)) |>
+  mutate(rank = row_number())
 ```
 
-```{r coef-table}
-final_model_coefs_filtered |>
-  arrange(desc(abs(estimate))) |>
-  knitr::kable(digits = 3, caption = "Non-zero lasso coefficients (sorted by magnitude)")
-```
+We can plot the cross-validated variable importance.
 
-```{r coef-plot, fig.height=6}
-final_model_coefs_filtered |>
-  ggplot(aes(x = estimate, y = reorder(paste(pred, muscle, sep = " - "), abs(estimate)), fill = estimate > 0)) +
-  geom_col(show.legend = FALSE) +
-  scale_fill_manual(values = palette_main) +
+```{r vip-plot, fig.height=7}
+vip_cv_summary |>
+  mutate(se_importance = sd_importance / sqrt(5)) |>
+  ggplot(aes(
+    x = mean_importance,
+    y = reorder(Variable, mean_importance),
+    xmin = pmax(0, mean_importance - 1.96 * se_importance),
+    xmax = mean_importance + 1.96 * se_importance,
+    color = n_folds_nonzero
+  )) +
+  geom_point(size = 2.5) +
+  geom_errorbarh(height = 0.3) +
+  scale_x_continuous(limits = c(0, 1)) +
+  scale_color_viridis_c(
+    name = "Folds with\nnon-zero importance",
+    limits = c(0, 5),
+    breaks = 0:5
+  ) +
   labs(
-    title = "Non-Zero Lasso Coefficients",
-    subtitle = "Features retained after L1 regularisation",
-    x = "Coefficient Estimate",
+    title = "Cross-validated feature importance (XGBoost gain)",
+    subtitle = "Error bars show 95% CI across 5 CV folds; colour shows fold-level stability",
+    x = "Mean gain importance",
     y = NULL
   )
-```
-
-```{r coef-by-muscle}
-final_model_coefs_filtered |>
-  group_by(muscle) |>
-  count() |>
-  arrange(desc(n)) |>
-  knitr::kable(caption = "Number of retained features per muscle")
 ```
 
 # Calibration Analysis
@@ -423,7 +501,7 @@ best_workflow_predictions |>
     truth = mimics_myositis,
     estimate = .pred_Myositis,
     event_level = "second",
-    step_size = 0.025
+    step_size = 0.025,
   ) +
   labs(title = "Calibration Plot (Pre-Calibration)")
 ```
@@ -457,7 +535,7 @@ logit_val_best <- cal_validate_logistic(
   best_workflow_resamples,
   metrics = metric_set(roc_auc, brier_class),
   save_pred = TRUE,
-  smooth = FALSE
+  smooth = TRUE
 )
 
 logit_val_best |>
@@ -492,14 +570,14 @@ collect_predictions(logit_val_best) |>
   )
 ```
 
-Logistic calibration has not improved the model calibration. We continue with the uncalibrated model.
+Logistic calibration has improved the model calibration. We will compare the calibrated model against the uncalibrated model on the test set.
 
 # Threshold Tuning
 
 The default classification threshold of 0.5 may not be optimal. We evaluate sensitivity, specificity, and Youden's J index across a range of thresholds to find a cut-point that best balances the two.
 
 ```{r threshold-perf}
-best_workflow_thresholds <- best_workflow_predictions |>
+best_workflow_thresholds <- collect_predictions(logit_val_best) |>
   threshold_perf(
     truth = mimics_myositis,
     estimate = .pred_Myositis,
@@ -537,14 +615,66 @@ best_workflow_thresholds |>
 We fit the final model on the full training set and evaluate on the held-out test set.
 
 ```{r final-fit, cache=TRUE}
+print(final_model_config)
+
 final_model_fit <- final_model_config  |>
-  last_fit(data_split, metrics = m_set)
+  last_fit(data_split, metrics = m_set_prob)
+
+final_model_fit_cal <- cal_estimate_logistic(final_model_fit |> collect_predictions(), truth = mimics_myositis,
+    smooth = TRUE)
 ```
 
 ```{r final-metrics}
-final_model_fit |>
-  collect_metrics() |>
-  knitr::kable(digits = 3, caption = "Final model performance on test set")
+threshold <- 0.525
+
+final_preds <- final_model_fit |>
+  collect_predictions() |>
+  mutate(sex = df_test$sex[.row])
+final_preds_cal <- final_preds |> cal_apply(final_model_fit_cal)
+
+apply_threshold <- function(preds, thr) {
+  preds |>
+    mutate(.pred_class = make_two_class_pred(
+      .pred_Mimics,
+      levels(mimics_myositis),
+      threshold = thr
+    ))
+}
+
+metrics_uncal <- bind_rows(
+  final_preds |> m_set_prob(truth = mimics_myositis, estimate = .pred_class, .pred_Mimics),
+  final_preds |> apply_threshold(threshold) |> m_set_class(truth = mimics_myositis, estimate = .pred_class, event_level = "second")
+)
+
+metrics_cal <- bind_rows(
+  final_preds_cal |> m_set_prob(truth = mimics_myositis, estimate = .pred_class, .pred_Mimics),
+  final_preds_cal |> apply_threshold(threshold) |> m_set_class(truth = mimics_myositis, estimate = .pred_class, event_level = "second")
+)
+
+bind_rows(
+  metrics_uncal |> mutate(calibration = "uncalibrated"),
+  metrics_cal   |> mutate(calibration = "calibrated")
+) |>
+  select(calibration, .metric, .estimate) |>
+  pivot_wider(names_from = calibration, values_from = .estimate) |>
+  knitr::kable(
+    digits = 3,
+    caption = paste0("Final model performance on test set (threshold = ", threshold, ")")
+  )
 ```
 
-We see that the ROC AUC and Brier score are a bit lower than in our training set.
+We see that the ROC AUC and Brier score are a bit lower than in our training set. However, the demographic parity score suggests that there is a difference in detection prevalence of myositis between sex levels. We can take a closer look at this:
+
+```{r}
+
+final_preds_cal |>
+  apply_threshold(threshold) |>
+  group_by(sex) |>
+  detection_prevalence(truth = mimics_myositis, estimate = .pred_class, event_level = "second") |>
+  left_join(final_preds_cal |>
+  group_by(sex) |>
+  summarise(n = n()), by = "sex")
+
+```
+
+We see that while there are fewer men in the test set, they also have a lower detection prevalence for myositis.
