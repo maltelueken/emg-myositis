@@ -52,7 +52,7 @@ palette_main <- c("#2C7BB6", "#D7191C")
 We predict the binary outcome Myositis vs. Mimics using sex (binary), age (continuous), and seven EMG features each measured at 10 different muscles.
 
 ```{r data-loading}
-df_raw <- read_spss("data/raw/IIM EMG edit3_new.sav")
+df_raw <- read_spss("data/raw/IIM EMG edit3_onder500uV.sav")
 
 general_cols <- c("Participant_Id", "Subtype_Myositis_Mimics", "Sex", "Age")
 
@@ -177,7 +177,7 @@ recipe_median_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_nzv(all_predictors()) |>
   step_filter_missing(all_predictors()) |>
   step_impute_median(all_numeric_predictors()) |>
-  step_normalize(all_numeric_predictors()) |>
+  step_normalize(all_of("age")) |>
   step_dummy(all_nominal_predictors()) |>
   step_corr()
 
@@ -185,7 +185,7 @@ recipe_knn_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_nzv(all_predictors()) |>
   step_filter_missing(all_predictors()) |>
   step_impute_knn(all_predictors()) |>
-  step_normalize(all_numeric_predictors()) |>
+  step_normalize(all_of("age")) |>
   step_dummy(all_nominal_predictors()) |>
   step_corr()
 
@@ -193,7 +193,7 @@ recipe_bag_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_nzv(all_predictors()) |>
   step_filter_missing(all_predictors()) |>
   step_impute_bag(all_predictors()) |>
-  step_normalize(all_numeric_predictors()) |>
+  step_normalize(all_of("age")) |>
   step_dummy(all_nominal_predictors()) |>
   step_corr()
 
@@ -332,12 +332,31 @@ save(wflow_set_fit, file = "cv_fit.RData")
 ```{r metric-comparison, fig.width=10, fig.height=8}
 wflow_set_fit |>
   collect_metrics() |>
-  ggplot(aes(x = model, y = mean, color = preproc)) +
+  separate_wider_delim(wflow_id, delim = "_", names = c("imputation", "model_type")) |>
+  mutate(
+    imputation = case_match(
+      imputation,
+      "bag" ~ "Bagged tree",
+      "knn" ~ "KNN",
+      "median" ~ "Median"
+    ),
+    model = case_match(
+      model,
+      "boost_tree" ~ "XGBoost",
+      "logistic_reg" ~ "Logistic regression"
+    ),
+    .metric = case_match(
+      .metric,
+      "brier_class" ~ "Brier score",
+      "roc_auc" ~ "ROC AUC"
+    )
+  ) |>
+  # filter(.metric == "roc_auc") |>
+  ggplot(aes(x = model, y = mean, fill = imputation)) +
   facet_wrap(~ .metric, scales = "free_y") +
-  geom_violin(color = "black") +
-  geom_point(size = 2.5, position = position_jitter(0.1)) +
+  geom_boxplot(color = "black", position = position_dodge()) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
-  scale_color_brewer(palette = "Set2", name = "Imputation") +
+  scale_fill_brewer(palette = "Set2", name = "Imputation") +
   labs(
     title = "Cross-Validated Performance Across Workflows",
     subtitle = "Comparing imputation strategies and model types",
@@ -476,7 +495,8 @@ vip_cv_summary |>
   scale_color_viridis_c(
     name = "Folds with\nnon-zero importance",
     limits = c(0, 5),
-    breaks = 0:5
+    breaks = 0:5,
+    end = 0.9
   ) +
   labs(
     title = "Cross-validated feature importance (XGBoost gain)",
@@ -624,12 +644,29 @@ final_model_fit_cal <- cal_estimate_logistic(final_model_fit |> collect_predicti
     smooth = TRUE)
 ```
 
+We can print which predictors were removed/modified at which preprocessing step:
+
+```{r}
+
+final_model_recipe <- extract_recipe(final_model_fit)
+
+for (i in 1:7) {
+  df_step <- tidy(final_model_recipe, i)
+  if (i == 7) {
+    print(df_step |> arrange(desc(score)))
+  } else {
+    print(df_step)
+  }
+}
+
+```
+
 ```{r final-metrics}
 threshold <- 0.525
 
 final_preds <- final_model_fit |>
   collect_predictions() |>
-  mutate(sex = df_test$sex[.row])
+  mutate(sex = df_fit$sex[.row])
 final_preds_cal <- final_preds |> cal_apply(final_model_fit_cal)
 
 apply_threshold <- function(preds, thr) {
@@ -663,7 +700,7 @@ bind_rows(
   )
 ```
 
-We see that the ROC AUC and Brier score are a bit lower than in our training set. However, the demographic parity score suggests that there is a difference in detection prevalence of myositis between sex levels. We can take a closer look at this:
+We see that the ROC AUC and Brier score are a bit lower than in our training set. The demographic parity score suggests that there is no difference in detection prevalence of myositis between sex levels. We can take a closer look at this:
 
 ```{r}
 
@@ -677,4 +714,4 @@ final_preds_cal |>
 
 ```
 
-We see that while there are fewer men in the test set, they also have a lower detection prevalence for myositis.
+We see that while there are fewer men in the test set, they also have a similar detection prevalence for myositis.
