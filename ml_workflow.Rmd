@@ -23,6 +23,8 @@ knitr::opts_chunk$set(
   dpi = 150
 )
 
+source("step_predictor_best_thr.R")
+
 library(haven)
 library(tidyr)
 library(dplyr)
@@ -61,7 +63,7 @@ emg_cols <- c(
   "spont_fasc",
   "contr_dur",
   "contr_poly",
-  "onder1mv",
+  "onder500uv",
   "maxcontr_comm",
   "maxcontr_crd"
 )
@@ -177,36 +179,33 @@ recipe_median_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_nzv(all_predictors()) |>
   step_filter_missing(all_predictors()) |>
   step_impute_median(all_numeric_predictors()) |>
-  step_normalize(all_of("age")) |>
-  step_dummy(all_nominal_predictors()) |>
-  step_corr()
+  step_normalize(any_of("age")) |>
+  step_dummy(all_nominal_predictors())
 
 recipe_knn_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_nzv(all_predictors()) |>
   step_filter_missing(all_predictors()) |>
   step_impute_knn(all_predictors()) |>
-  step_normalize(all_of("age")) |>
-  step_dummy(all_nominal_predictors()) |>
-  step_corr()
+  step_normalize(any_of("age")) |>
+  step_dummy(all_nominal_predictors())
 
 recipe_bag_impute <- recipe(mimics_myositis ~ ., data = df_fit) |>
   step_nzv(all_predictors()) |>
   step_filter_missing(all_predictors()) |>
   step_impute_bag(all_predictors()) |>
-  step_normalize(all_of("age")) |>
-  step_dummy(all_nominal_predictors()) |>
-  step_corr()
+  step_normalize(any_of("age")) |>
+  step_dummy(all_nominal_predictors())
 
 score_name = "roc_auc"
 
 recipe_median_impute_bt <- recipe_median_impute |>
-  step_predictor_best(all_predictors(), score = score_name, prop_terms = tune())
+  step_predictor_best_thr(all_predictors(), score = score_name, score_threshold = tune())
 
 recipe_knn_impute_bt <- recipe_knn_impute |>
-  step_predictor_best(all_predictors(), score = score_name, prop_terms = tune())
+  step_predictor_best_thr(all_predictors(), score = score_name, score_threshold = tune())
 
 recipe_bag_impute_bt <- recipe_bag_impute |>
-  step_predictor_best(all_predictors(), score = score_name, prop_terms = tune())
+  step_predictor_best_thr(all_predictors(), score = score_name, score_threshold = tune())
 ```
 
 # Model Specifications
@@ -238,7 +237,8 @@ penalty_grid <- tibble(penalty = 10^seq(-3, 0, length.out = 50))
 bt_grid <- expand.grid(
   mtry = seq(2, 20, length.out = 5),
   learn_rate = 10^seq(-4, 0, length.out = 10),
-  prop_terms = c(0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1.0)
+  # thresh = seq(0.5, 1.0, 0.05)
+  score_threshold = seq(0.5, 0.9, 0.05)
 )
 ```
 
@@ -330,6 +330,7 @@ save(wflow_set_fit, file = "cv_fit.RData")
 ## Metric Overview
 
 ```{r metric-comparison, fig.width=10, fig.height=8}
+
 wflow_set_fit |>
   collect_metrics() |>
   separate_wider_delim(wflow_id, delim = "_", names = c("imputation", "model_type")) |>
@@ -399,7 +400,7 @@ best_workflow <- wflow_set_fit |>
   extract_workflow_set_result(best_workflow_name)
 
 best_params <- best_workflow |>
-  select_by_pct_loss(metric = "roc_auc", prop_terms, limit = 5)
+  select_by_pct_loss(metric = "roc_auc", desc(score_threshold), limit = 5)
 
 best_params |>
   knitr::kable(digits = 4, caption = "Selected hyperparameters")
@@ -650,9 +651,9 @@ We can print which predictors were removed/modified at which preprocessing step:
 
 final_model_recipe <- extract_recipe(final_model_fit)
 
-for (i in 1:7) {
+for (i in 1:6) {
   df_step <- tidy(final_model_recipe, i)
-  if (i == 7) {
+  if (i == 6) {
     print(df_step |> arrange(desc(score)))
   } else {
     print(df_step)
@@ -662,7 +663,7 @@ for (i in 1:7) {
 ```
 
 ```{r final-metrics}
-threshold <- 0.525
+threshold <- optimal_threshold
 
 final_preds <- final_model_fit |>
   collect_predictions() |>
