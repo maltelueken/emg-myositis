@@ -14,7 +14,7 @@ library(dials)
 step_predictor_best_thr <- function(recipe, ..., score, role = NA,
                                     trained = FALSE,
                                     score_threshold = 0.55,
-                                    min_terms = 2L,
+                                    min_terms = 1L,
                                     results = NULL, removals = NULL,
                                     skip = FALSE,
                                     id = rand_id("predictor_best_thr")) {
