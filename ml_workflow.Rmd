@@ -1,8 +1,7 @@
 ---
 title: "EMG Classification of Myositis vs. Mimics"
-subtitle: ""
-author: ""
-date: ""
+author: ''
+date: ''
 output:
   html_document:
     toc: true
@@ -10,6 +9,9 @@ output:
     code_folding: hide
     theme: flatly
     fig_caption: true
+  word_document:
+    toc: true
+subtitle: ''
 ---
 
 ```{r setup, include=FALSE}
@@ -653,6 +655,8 @@ best_workflow_thresholds_uncal <- best_workflow_predictions |>
   )
 
 best_workflow_thresholds_cal <- collect_predictions(logit_val_best) |>
+  # Predictions contain both uncalibrated and calibrated probabilities
+  filter(.type == "calibrated") |>
   threshold_perf(
     truth = mimics_myositis,
     estimate = .pred_Myositis,
@@ -714,19 +718,20 @@ best_workflow_thresholds_cal |>
   )
 ```
 
-Both the uncalibrated and calibrated model show `r optimal_threshold_cal` as the best threshold.
+The best threshold is `r optimal_threshold_uncal` for the uncalibrated model and `r optimal_threshold_cal` for the calibrated model.
 
 # Final Evaluation on Test Set
 
-We fit the selected model on the full train set and evaluate on the test set. We also calibrate the predicted probabilities.
+We fit the selected model on the full train set and evaluate on the test set. We also calibrate the predicted probabilities using a Beta calibration model that is estimated on the out-of-sample cross-validation predictions from the train set, so that the test set is only used for evaluation.
 
-```{r final-fit, cache=TRUE}
+```{r final-fit, cache=TRUE, dependson="calibration"}
 print(final_model_config)
 
 final_model_fit <- final_model_config  |>
   last_fit(data_split, metrics = m_set_prob)
 
-final_model_fit_cal <- cal_estimate_beta(final_model_fit |> collect_predictions(), truth = mimics_myositis,
+# Estimate calibration on out-of-sample CV predictions from the train set (not on the test set)
+final_model_fit_cal <- cal_estimate_beta(best_workflow_resamples |> collect_predictions(), truth = mimics_myositis,
     smooth = TRUE)
 ```
 
@@ -801,7 +806,7 @@ bind_rows(
   )
 ```
 
-We can see that the uncalibrated and calibrated model have similar ROC AUC scores. However, the calibrated model has a lower (better) Brier score while the uncalibrated model has a slightly higher accuracy. Moreover, the calibrated model is more balanced with respect to sensitivity and specificity, whereas the uncalibrated model is more sensitive. We see that the ROC AUC and Brier score are a bit lower than in our training set. The demographic parity score suggests that there is no difference in detection prevalence of myositis between sex levels.
+We can see that the uncalibrated and calibrated model have the same ROC AUC score. The calibrated model has a lower (better) Brier score, while the uncalibrated model has a higher accuracy. At their respective thresholds, both models have the same specificity, but the uncalibrated model is more sensitive. Compared to the cross-validation results in the train set, the ROC AUC is lower for both models. The Brier score is slightly higher (worse) for the uncalibrated model and lower (better) for the calibrated model. The demographic parity score shows that the difference in detection prevalence of myositis between sex levels is larger for the calibrated model (about 9 percentage points) than for the uncalibrated model (about 3 percentage points). Because the test set is small (25 female and 16 male patients), these differences should be interpreted with caution.
 
 We can compare the predicted probabilities of the uncalibrated and calibrated model against the true class labels.
 
@@ -814,7 +819,14 @@ final_preds |>
   pivot_longer(c(.pred_Myositis__uncalibrated, .pred_Myositis__calibrated), names_prefix = ".pred_Myositis__", names_to = "calibrated") |>
   ggplot(aes(x = value, fill = mimics_myositis)) +
   geom_histogram(col = "white", bins = 40, alpha = 0.8) +
-  geom_vline(xintercept = c(optimal_threshold_uncal, optimal_threshold_cal)) +
+  # Show the threshold of each model only in its own panels
+  geom_vline(
+    data = tibble(
+      calibrated = c("uncalibrated", "calibrated"),
+      threshold = c(optimal_threshold_uncal, optimal_threshold_cal)
+    ),
+    aes(xintercept = threshold)
+  ) +
   facet_grid(rows = vars(mimics_myositis), cols = vars(calibrated)) +
   geom_rug(aes(color = mimics_myositis), alpha = 0.5) +
   # xlim(c(-0.1, 1.1)) +
