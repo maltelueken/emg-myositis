@@ -714,7 +714,7 @@ best_workflow_thresholds_cal |>
   )
 ```
 
-Both the uncalibrated and calibrated model show r`optimal_threshold_cal` as the best threshold.
+Both the uncalibrated and calibrated model show `r optimal_threshold_cal` as the best threshold.
 
 # Final Evaluation on Test Set
 
